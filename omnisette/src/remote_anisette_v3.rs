@@ -121,6 +121,12 @@ pub struct AnisetteClient {
     url: String
 }
 
+#[derive(Deserialize)]
+struct ServerClientInfo {
+    client_info: String,
+    user_agent: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct ProvisionBodyData {
@@ -173,16 +179,20 @@ impl AnisetteClient {
         })
     }
 
-    fn build_apple_request(&self, state: &AnisetteState, mut builder: RequestBuilder) -> RequestBuilder {
+    async fn server_client_info(&self) -> Result<ServerClientInfo, AnisetteError> {
+        Ok(make_reqwest()?.get(format!("{}/v3/client_info", self.url)).send().await?.error_for_status()?.json().await?)
+    }
+
+    fn build_apple_request(&self, state: &AnisetteState, server: &ServerClientInfo, mut builder: RequestBuilder) -> RequestBuilder {
         let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 
         // missing: Connection, Accept-Encdoing
-        builder = builder.header("User-Agent", &self.login_info.akd_user_agent)
+        builder = builder.header("User-Agent", &server.user_agent)
             .header("X-Apple-Baa-E", "-10000")
             .header("X-Apple-I-MD-LU", encode_hex(&state.md_lu()))
             .header("X-Mme-Device-Id", state.device_id())
             .header("X-Apple-Baa-Avail", "2")
-            .header("X-Mme-Client-Info", &self.login_info.mme_client_info)
+            .header("X-Mme-Client-Info", &server.client_info)
             .header("X-Apple-I-Client-Time", dt.format("%+").to_string())
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("X-Apple-Client-App-Name", "akd")
@@ -237,7 +247,7 @@ impl AnisetteClient {
                 if message.contains("-45061") {
                     Err(AnisetteError::AnisetteNotProvisioned)
                 } else {
-                    panic!("Unknown error {}", message)
+                    Err(AnisetteError::InvalidArgument(format!("anisette server get_headers error: {message}")))
                 }
             },
             AnisetteHeaders::Headers { machine_id, one_time_password, routing_info } => {
@@ -255,8 +265,9 @@ impl AnisetteClient {
 
     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
         debug!("Provisioning Anisette");
+        let server = self.server_client_info().await?;
         let http_client = make_reqwest()?;
-        let resp = self.build_apple_request(&state, http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"))
+        let resp = self.build_apple_request(&state, &server, http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"))
             .send().await?;
         let text = resp.text().await?;
 
@@ -287,8 +298,10 @@ impl AnisetteClient {
         }
 
         loop {
-            let Some(Ok(data)) = connection.next().await else {
-                continue
+            let data = match connection.next().await {
+                Some(Ok(data)) => data,
+                Some(Err(error)) => return Err(error.into()),
+                None => return Err(AnisetteError::InvalidArgument("provisioning socket closed before success".into())),
             };
             if data.is_text() {
                 let txt = data.to_text().unwrap();
@@ -305,7 +318,7 @@ impl AnisetteClient {
                     ProvisionInput::GiveStartProvisioningData => {
                         let http_client = make_reqwest()?;
                         let body_data = ProvisionBodyData { header: Dictionary::new(), request: Dictionary::new() };
-                        let resp = self.build_apple_request(state, http_client.post(start_provisioning_url))
+                        let resp = self.build_apple_request(state, &server, http_client.post(start_provisioning_url))
                             .body(plist_to_string(&body_data)?)
                             .send().await?;
                         let text = resp.text().await?;
@@ -325,13 +338,17 @@ impl AnisetteClient {
                     ProvisionInput::GiveEndProvisioningData { cpim } => {
                         let http_client = make_reqwest()?;
                         let body_data = ProvisionBodyData { header: Dictionary::new(), request: Dictionary::from_iter([("cpim", cpim)].into_iter()) };
-                        let resp = self.build_apple_request(state, http_client.post(end_provisioning_url))
+                        let resp = self.build_apple_request(state, &server, http_client.post(end_provisioning_url))
                             .body(plist_to_string(&body_data)?)
                             .send().await?;
                         let text = resp.text().await?;
 
                         let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-                        let response = protocol_val.as_dictionary().unwrap().get("Response").unwrap().as_dictionary().unwrap();
+                        let response = protocol_val.as_dictionary().and_then(|d| d.get("Response")).and_then(|r| r.as_dictionary())
+                            .ok_or_else(|| AnisetteError::InvalidArgument(format!("finishMachineProvisioning returned no Response: {text}")))?;
+                        if response.get("ptm").is_none() || response.get("tk").is_none() {
+                            return Err(AnisetteError::InvalidArgument(format!("Apple rejected finishMachineProvisioning: {:?}", response.get("Status"))));
+                        }
 
                         debug!("GiveEndProvisioningData");
 
@@ -414,7 +431,7 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
                     client.provision(state).await?;
                     plist::to_file_xml(config_path, state)?;
                     client.get_headers(&state).await?
-                } else { panic!() }
+                } else { return Err(err) }
             },
         };
         Ok(data.get_headers())
