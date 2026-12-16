@@ -431,6 +431,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             // .danger_accept_invalid_certs(true)
             .http1_title_case_headers()
             .connection_verbose(true)
+            .pool_max_idle_per_host(0)
             .build()?;
 
         Ok(AppleAccount {
